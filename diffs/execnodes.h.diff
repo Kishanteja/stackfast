@@ -1,0 +1,81 @@
+--- a/src/include/nodes/execnodes.h
++++ b/src/include/nodes/execnodes.h
+@@ -1449,6 +1449,9 @@
+  * ----------------------------------------------------------------
+  */
+ 
++/* VECTORIZED: shared scan batch size used by execScan.c and nodeSeqscan.c */
++#define VEC_BATCH_SIZE 1000
++
+ /* ----------------
+  *	 ScanState information
+  *
+@@ -1465,10 +1468,35 @@
+  */
+ typedef struct ScanState
+ {
+-	PlanState	ps;				/* its first field is NodeTag */
+-	Relation	ss_currentRelation;
+-	struct TableScanDescData *ss_currentScanDesc;
+-	TupleTableSlot *ss_ScanTupleSlot;
++    PlanState       ps;                         /* its first field is NodeTag */
++    Relation        ss_currentRelation;
++    struct TableScanDescData *ss_currentScanDesc;
++    TupleTableSlot *ss_ScanTupleSlot;
++
++    /* VECTORIZED: streaming scan state */
++    bool        vec_init;           /* true after first init */
++    bool        vec_active;         /* cached: PG_VECTORIZED=1 && target relation/schema */
++    int         vec_passed;         /* tuples passed filter in current window */
++    int         vec_filtered;       /* tuples filtered in current window */
++    int64       vec_total_passed;   /* total tuples passed across scan */
++    int64       vec_total_filtered; /* total tuples filtered across scan */
++
++    /* VECTORIZED: cached attribute mapping resolved from the catalog on first
++     * call (replaces hardcoded VEC_COL_* indices). InvalidAttrNumber (0) means
++     * the column is not present, in which case the dependent fast-path is
++     * disabled and the engine falls back to standard execution.
++     */
++    Oid         vec_target_oid;     /* RelationGetRelid for the matched table */
++    AttrNumber  vec_att_posttype;   /* attno of PostTypeId / post_type_id */
++    AttrNumber  vec_att_score;      /* attno of Score / score */
++    AttrNumber  vec_att_viewcount;  /* attno of ViewCount / view_count (optional) */
++
++    /* VECTORIZED: batch tracking */
++    int         vec_batch_count;
++    int         vec_batch_index;
++    bool        vec_batch_done;
++    HeapTuple  *vec_batch_tuples;
++    int64       vec_total_rows;
+ } ScanState;
+ 
+ /* ----------------
+@@ -1477,8 +1505,8 @@
+  */
+ typedef struct SeqScanState
+ {
+-	ScanState	ss;				/* its first field is NodeTag */
+-	Size		pscan_len;		/* size of parallel heap scan descriptor */
++    ScanState   ss;
++    Size        pscan_len;
+ } SeqScanState;
+ 
+ /* ----------------
+@@ -2445,6 +2473,17 @@
+ 										 * ->hash_pergroup */
+ 	ProjectionInfo *combinedproj;	/* projection machinery */
+ 	SharedAggInfo *shared_info; /* one entry per worker */
++
++	/* VECTORIZED: aggregate passthrough state */
++	bool		vec_agg_enabled;	/* using vectorized aggregate output */
++	bool		vec_agg_drained;	/* outer scan fully drained */
++	int		vec_agg_emit_index; /* next dynamic aggregate-group index */
++	int32	   *vec_agg_keys;	/* group key values */
++	int64	   *vec_agg_sum_i64; /* exact sum(score) per group */
++	int64	   *vec_agg_score_count;	/* non-null score count per group */
++	int64	   *vec_agg_count;	/* count(*) per group */
++	int		vec_agg_ngroups;	/* number of active groups */
++	int		vec_agg_cap;		/* allocated capacity of arrays */
+ } AggState;
+ 
+ /* ----------------

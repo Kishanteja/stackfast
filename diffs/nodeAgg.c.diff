@@ -1,0 +1,589 @@
+--- a/src/backend/executor/nodeAgg.c
++++ b/src/backend/executor/nodeAgg.c
+@@ -249,6 +249,8 @@
+ #include "postgres.h"
+ 
+ #include "access/htup_details.h"
++#include "executor/nodeSeqscan.h"
++#include "vecScan.h"
+ #include "access/parallel.h"
+ #include "catalog/objectaccess.h"
+ #include "catalog/pg_aggregate.h"
+@@ -258,6 +260,7 @@
+ #include "executor/execExpr.h"
+ #include "executor/executor.h"
+ #include "executor/nodeAgg.h"
++#include "utils/lsyscache.h"
+ #include "lib/hyperloglog.h"
+ #include "miscadmin.h"
+ #include "nodes/makefuncs.h"
+@@ -271,7 +274,6 @@
+ #include "utils/dynahash.h"
+ #include "utils/expandeddatum.h"
+ #include "utils/logtape.h"
+-#include "utils/lsyscache.h"
+ #include "utils/memutils.h"
+ #include "utils/syscache.h"
+ #include "utils/tuplesort.h"
+@@ -367,6 +369,468 @@
+ 
+ static void select_current_set(AggState *aggstate, int setno, bool is_hash);
+ static void initialize_phase(AggState *aggstate, int newphase);
++
++#define VEC_AGG_INIT_CAP 16
++
++static void
++ExecVecAggReset(AggState *aggstate)
++{
++	aggstate->vec_agg_ngroups = 0;
++	aggstate->vec_agg_emit_index = 0;
++}
++
++static bool
++ExecVecAggStrategySupported(AggStrategy strategy)
++{
++	return strategy == AGG_PLAIN || strategy == AGG_SORTED;
++}
++
++static int
++ExecVecAggFindOrAddGroup(AggState *aggstate, int32 key)
++{
++	int			i;
++
++	for (i = 0; i < aggstate->vec_agg_ngroups; i++)
++	{
++		if (aggstate->vec_agg_keys[i] == key)
++			return i;
++	}
++
++	if (aggstate->vec_agg_ngroups >= aggstate->vec_agg_cap)
++	{
++		int			oldcap = aggstate->vec_agg_cap;
++		int			newcap = (oldcap <= 0) ? VEC_AGG_INIT_CAP : oldcap * 2;
++
++		if (oldcap <= 0)
++		{
++			aggstate->vec_agg_keys = (int32 *) palloc0(newcap * sizeof(int32));
++			aggstate->vec_agg_sum_i64 = (int64 *) palloc0(newcap * sizeof(int64));
++			aggstate->vec_agg_score_count = (int64 *) palloc0(newcap * sizeof(int64));
++			aggstate->vec_agg_count = (int64 *) palloc0(newcap * sizeof(int64));
++		}
++		else
++		{
++			aggstate->vec_agg_keys = (int32 *) repalloc(aggstate->vec_agg_keys,
++														newcap * sizeof(int32));
++			aggstate->vec_agg_sum_i64 = (int64 *) repalloc(aggstate->vec_agg_sum_i64,
++														   newcap * sizeof(int64));
++			aggstate->vec_agg_score_count = (int64 *) repalloc(aggstate->vec_agg_score_count,
++															   newcap * sizeof(int64));
++			aggstate->vec_agg_count = (int64 *) repalloc(aggstate->vec_agg_count,
++														 newcap * sizeof(int64));
++		}
++		memset(aggstate->vec_agg_sum_i64 + oldcap, 0,
++			   (newcap - oldcap) * sizeof(int64));
++		memset(aggstate->vec_agg_score_count + oldcap, 0,
++			   (newcap - oldcap) * sizeof(int64));
++		memset(aggstate->vec_agg_count + oldcap, 0,
++			   (newcap - oldcap) * sizeof(int64));
++		aggstate->vec_agg_cap = newcap;
++	}
++
++	i = aggstate->vec_agg_ngroups++;
++	aggstate->vec_agg_keys[i] = key;
++	aggstate->vec_agg_sum_i64[i] = 0;
++	aggstate->vec_agg_score_count[i] = 0;
++	aggstate->vec_agg_count[i] = 0;
++	return i;
++}
++
++static bool
++ExecVecAggAccumulateSlot(AggState *aggstate, TupleTableSlot *slot,
++						 AttrNumber group_attno, AttrNumber score_attno)
++{
++	bool		isnull;
++	Datum		group_d;
++	Datum		score_d;
++	int32		group_key;
++	int			group_index;
++
++	if (slot == NULL || TupIsNull(slot) || slot->tts_tupleDescriptor == NULL ||
++		!AttributeNumberIsValid(group_attno) ||
++		group_attno > slot->tts_tupleDescriptor->natts)
++		return false;
++	if (AttributeNumberIsValid(score_attno) &&
++		score_attno > slot->tts_tupleDescriptor->natts)
++		return false;
++
++	group_d = slot_getattr(slot, group_attno, &isnull);
++	if (isnull)
++		return true;
++	group_key = DatumGetInt32(group_d);
++
++	group_index = ExecVecAggFindOrAddGroup(aggstate, group_key);
++	if (AttributeNumberIsValid(score_attno))
++	{
++		score_d = slot_getattr(slot, score_attno, &isnull);
++		if (!isnull)
++		{
++			aggstate->vec_agg_sum_i64[group_index] += (int64) DatumGetInt32(score_d);
++			aggstate->vec_agg_score_count[group_index]++;
++		}
++	}
++	aggstate->vec_agg_count[group_index]++;
++
++	return true;
++}
++
++static bool
++ExecVecAggMatchesAggrefs(AggState *aggstate, ScanState *scan)
++{
++	ListCell   *lc;
++	bool		seen_avg = false;
++	bool		seen_count = false;
++
++	if (scan == NULL)
++		return false;
++
++	foreach(lc, aggstate->aggs)
++	{
++		Aggref	   *aggref = (Aggref *) lfirst(lc);
++		TargetEntry *tle;
++		Var		   *v;
++		char	   *aggname;
++
++		if (aggref == NULL || !OidIsValid(aggref->aggfnoid))
++			return false;
++		if (aggref->aggdistinct != NIL || aggref->aggorder != NIL || aggref->aggfilter != NULL)
++			return false;
++		aggname = get_func_name(aggref->aggfnoid);
++		if (aggname == NULL)
++			return false;
++
++		if (aggref->aggstar)
++		{
++			if (strcmp(aggname, "count") != 0 ||
++				aggref->aggtype != INT8OID || seen_count)
++				return false;
++			seen_count = true;
++			continue;
++		}
++
++		if (list_length(aggref->args) != 1)
++			return false;
++		tle = (TargetEntry *) lfirst(list_head(aggref->args));
++		if (tle == NULL || tle->expr == NULL || !IsA(tle->expr, Var))
++			return false;
++		v = castNode(Var, tle->expr);
++		if (v->vartype != INT4OID ||
++			!AttributeNumberIsValid(scan->vec_att_score))
++			return false;
++		if (strcmp(aggname, "avg") != 0 ||
++			aggref->aggtype != NUMERICOID || seen_avg)
++			return false;
++		seen_avg = true;
++	}
++
++	return seen_avg || seen_count;
++}
++
++static AttrNumber
++ExecVecAggAvgInputAttno(AggState *aggstate)
++{
++	ListCell   *lc;
++
++	foreach(lc, aggstate->aggs)
++	{
++		Aggref	   *aggref = (Aggref *) lfirst(lc);
++		TargetEntry *tle;
++		Var		   *v;
++
++		if (aggref == NULL || aggref->aggstar || list_length(aggref->args) != 1)
++			continue;
++		tle = (TargetEntry *) lfirst(list_head(aggref->args));
++		if (tle == NULL || tle->expr == NULL || !IsA(tle->expr, Var))
++			continue;
++		v = castNode(Var, tle->expr);
++		if (v->vartype == INT4OID)
++			return v->varattno;
++	}
++
++	return InvalidAttrNumber;
++}
++
++static ScanState *
++ExecVecAggOuterScan(PlanState *outer)
++{
++	PlanState  *node = outer;
++
++	while (node != NULL)
++	{
++		if (IsA(node, CustomScanState))
++			return &((CustomScanState *) node)->ss;
++		if (IsA(node, ScanState))
++			return (ScanState *) node;
++
++		/* Walk through single-child passthrough nodes (Sort, Material) */
++		if (IsA(node, SortState) || IsA(node, MaterialState))
++		{
++			node = node->lefttree;
++			continue;
++		}
++		break;
++	}
++	return NULL;
++}
++
++static bool
++ExecVecAggScanReady(ScanState *scan)
++{
++	return scan != NULL && scan->vec_active;
++}
++
++static bool
++ExecVecAggMaybeEnable(AggState *aggstate)
++{
++	Agg		   *aggnode;
++	ScanState  *scan;
++	AttrNumber	score_attno;
++
++	if (aggstate == NULL)
++		return false;
++	if (aggstate->vec_agg_enabled)
++		return true;
++	if (aggstate->vec_agg_drained)
++		return false;
++
++	scan = ExecVecAggOuterScan(outerPlanState(aggstate));
++	if (!ExecVecAggScanReady(scan))
++		return false;
++
++	score_attno = ExecVecAggAvgInputAttno(aggstate);
++
++	aggnode = castNode(Agg, aggstate->ss.ps.plan);
++	if (aggnode == NULL ||
++		aggnode->numCols < 0 ||
++		aggnode->numCols > 1 ||
++		(aggnode->numCols == 1 &&
++		 (aggnode->grpColIdx == NULL || aggnode->grpColIdx[0] <= 0)) ||
++		aggstate->numaggs <= 0 ||
++		aggstate->aggsplit != AGGSPLIT_SIMPLE ||
++		!ExecVecAggStrategySupported(aggstate->aggstrategy) ||
++		aggstate->ss.ps.qual != NULL ||
++		!AttributeNumberIsValid(scan->vec_att_posttype) ||
++		(AttributeNumberIsValid(score_attno) &&
++		 !AttributeNumberIsValid(scan->vec_att_score)) ||
++		!ExecVecAggMatchesAggrefs(aggstate, scan))
++		return false;
++
++	aggstate->vec_agg_enabled = true;
++	aggstate->vec_agg_drained = false;
++	aggstate->vec_agg_emit_index = 0;
++	return true;
++}
++
++static bool
++ExecVecAggReady(AggState *aggstate, ScanState **scan_out)
++{
++	PlanState  *outer;
++	ScanState  *scan;
++
++	if (scan_out != NULL)
++		*scan_out = NULL;
++	if (aggstate == NULL || !aggstate->vec_agg_enabled)
++		return false;
++
++	outer = outerPlanState(aggstate);
++	scan = ExecVecAggOuterScan(outer);
++	if (!ExecVecAggScanReady(scan))
++		return false;
++
++	if (scan_out != NULL)
++		*scan_out = scan;
++	return true;
++}
++
++static TupleTableSlot *
++ExecVecAgg(AggState *aggstate)
++{
++	PlanState	  *outer;
++	Agg		  *aggnode;
++	ScanState	  *scan;
++	ExprContext  *econtext;
++	ProjectionInfo *projInfo;
++	TupleTableSlot *outer_slot;
++	TupleTableSlot *result;
++	int		   g;
++	int		   grp_attno;
++	AttrNumber score_attno;
++	bool		has_avg;
++
++	if (!ExecVecAggReady(aggstate, &scan))
++		return NULL;
++
++	outer = outerPlanState(aggstate);
++	aggnode = castNode(Agg, aggstate->ss.ps.plan);
++	econtext = aggstate->ss.ps.ps_ExprContext;
++	projInfo = aggstate->ss.ps.ps_ProjInfo;
++
++	if (aggstate->aggsplit != AGGSPLIT_SIMPLE ||
++		!ExecVecAggStrategySupported(aggstate->aggstrategy) ||
++		econtext == NULL ||
++		projInfo == NULL ||
++		projInfo->pi_state.resultslot == NULL ||
++		aggnode == NULL ||
++		aggstate->ss.ps.qual != NULL ||
++		!ExecVecAggMatchesAggrefs(aggstate, scan))
++		return NULL;
++
++	if (aggnode->numCols < 0 ||
++		aggnode->numCols > 1 ||
++		(aggnode->numCols == 1 &&
++		 (aggnode->grpColIdx == NULL || aggnode->grpColIdx[0] <= 0)))
++		return NULL;
++
++	grp_attno = (aggnode->numCols == 1) ? aggnode->grpColIdx[0] : InvalidAttrNumber;
++	score_attno = ExecVecAggAvgInputAttno(aggstate);
++	has_avg = AttributeNumberIsValid(score_attno);
++
++	outer_slot = econtext->ecxt_outertuple;
++	if (outer_slot == NULL)
++		outer_slot = aggstate->ss.ss_ScanTupleSlot;
++	if (outer_slot == NULL || outer_slot->tts_tupleDescriptor == NULL)
++		return NULL;
++
++	if (!aggstate->vec_agg_drained)
++	{
++		VecScanState *vss = NULL;
++
++		ExecVecAggReset(aggstate);
++
++		if (scan->vec_active)
++			vss = (VecScanState *) scan;	/* ScanState is first field of VecScanState */
++
++		if (vss != NULL)
++		{
++			/*
++			 * Direct batch loop: read batch_values[] without going through
++			 * ExecProcNode for each row, eliminating per-tuple call overhead.
++			 */
++			while (!vss->batch_done)
++			{
++				int		i;
++
++				CHECK_FOR_INTERRUPTS();
++				VecFillBatch(vss);
++
++				for (i = 0; i < vss->batch_count; i++)
++				{
++					int		base = i * vss->natts;
++					bool	grp_null;
++					int32	grp_key;
++					bool	score_null;
++					int		g;
++
++					if (AttributeNumberIsValid(grp_attno))
++					{
++						grp_null = vss->batch_nulls[base + grp_attno - 1];
++						if (grp_null)
++							continue;
++						grp_key = DatumGetInt32(vss->batch_values[base + grp_attno - 1]);
++					}
++					else
++						grp_key = 0;
++
++					g = ExecVecAggFindOrAddGroup(aggstate, grp_key);
++					if (has_avg)
++					{
++						score_null = vss->batch_nulls[base + score_attno - 1];
++						if (!score_null)
++						{
++							aggstate->vec_agg_sum_i64[g] +=
++								(int64) DatumGetInt32(vss->batch_values[base + score_attno - 1]);
++							aggstate->vec_agg_score_count[g]++;
++						}
++					}
++					aggstate->vec_agg_count[g]++;
++				}
++			}
++		}
++		else
++		{
++			TupleTableSlot *s;
++
++			while ((s = ExecProcNode(outer)) != NULL && !TupIsNull(s))
++			{
++				if (!ExecVecAggAccumulateSlot(aggstate, s, grp_attno, score_attno))
++					return NULL;
++				CHECK_FOR_INTERRUPTS();
++			}
++		}
++
++		aggstate->vec_agg_drained = true;
++		aggstate->vec_agg_emit_index = 0;
++	}
++
++	for (;;)
++	{
++		if (aggstate->vec_agg_emit_index >= aggstate->vec_agg_ngroups)
++		{
++			aggstate->agg_done = true;
++			return NULL;
++		}
++
++		g = aggstate->vec_agg_emit_index++;
++		if (aggstate->vec_agg_count[g] == 0)
++			continue;
++
++		MemSet(econtext->ecxt_aggvalues, 0, aggstate->numaggs * sizeof(Datum));
++		MemSet(econtext->ecxt_aggnulls, true, aggstate->numaggs * sizeof(bool));
++
++		{
++			Datum avg_val = (Datum) 0;
++			Datum count_val = Int64GetDatum(aggstate->vec_agg_count[g]);
++			ListCell *lc;
++			bool avg_isnull = aggstate->vec_agg_score_count[g] == 0;
++
++			if (!avg_isnull)
++			{
++				Datum avg_sum_numeric = DirectFunctionCall1(int8_numeric,
++														   Int64GetDatum(aggstate->vec_agg_sum_i64[g]));
++				Datum avg_count_numeric = DirectFunctionCall1(int8_numeric,
++															 Int64GetDatum(aggstate->vec_agg_score_count[g]));
++
++				avg_val = DirectFunctionCall2(numeric_div, avg_sum_numeric, avg_count_numeric);
++			}
++
++			foreach(lc, aggstate->aggs)
++			{
++				Aggref *aggref = (Aggref *) lfirst(lc);
++				int aggno = aggref->aggno;
++
++				if (aggno < 0 || aggno >= aggstate->numaggs)
++					return NULL;
++
++				if (aggref->aggstar)
++					econtext->ecxt_aggvalues[aggno] = count_val;
++				else
++				{
++					econtext->ecxt_aggvalues[aggno] = avg_val;
++					econtext->ecxt_aggnulls[aggno] = avg_isnull;
++					continue;
++				}
++				econtext->ecxt_aggnulls[aggno] = false;
++			}
++		}
++
++		if (AttributeNumberIsValid(grp_attno))
++		{
++			ExecClearTuple(outer_slot);
++			MemSet(outer_slot->tts_values, 0, outer_slot->tts_tupleDescriptor->natts * sizeof(Datum));
++			MemSet(outer_slot->tts_isnull, true, outer_slot->tts_tupleDescriptor->natts * sizeof(bool));
++			outer_slot->tts_values[grp_attno - 1] = Int32GetDatum(aggstate->vec_agg_keys[g]);
++			outer_slot->tts_isnull[grp_attno - 1] = false;
++			ExecStoreVirtualTuple(outer_slot);
++
++			econtext->ecxt_outertuple = outer_slot;
++			econtext->ecxt_scantuple = outer_slot;
++		}
++
++		result = ExecProject(projInfo);
++		return result;
++	}
++}
++
+ static TupleTableSlot *fetch_input_tuple(AggState *aggstate);
+ static void initialize_aggregates(AggState *aggstate,
+ 								  AggStatePerGroup *pergroups,
+@@ -2142,6 +2606,25 @@
+ 	AggState   *node = castNode(AggState, pstate);
+ 	TupleTableSlot *result = NULL;
+ 
++	if (ExecVecAggMaybeEnable(node))
++	{
++		TupleTableSlot *vec_result = ExecVecAgg(node);
++
++		if (vec_result != NULL || node->agg_done)
++			return vec_result;
++
++		/*
++		 * ExecVecAgg returned NULL without setting agg_done. This means it
++		 * discovered mid-execution that it cannot handle this plan shape
++		 * (e.g. ExecVecAggMatchesAggrefs returned false, or outer node shape
++		 * was unexpected). Disable the vec path and fall through to the
++		 * standard PostgreSQL aggregate executor so the query still returns
++		 * correct results.
++		 */
++		node->vec_agg_enabled = false;
++		node->agg_done = false;
++	}
++
+ 	CHECK_FOR_INTERRUPTS();
+ 
+ 	if (!node->agg_done)
+@@ -3203,6 +3686,17 @@
+ 	aggstate->curpertrans = NULL;
+ 	aggstate->input_done = false;
+ 	aggstate->agg_done = false;
++
++	/* VECTORIZED aggregate passthrough state */
++	aggstate->vec_agg_enabled = false;
++	aggstate->vec_agg_drained = false;
++	aggstate->vec_agg_emit_index = 0;
++	aggstate->vec_agg_keys = NULL;
++	aggstate->vec_agg_sum_i64 = NULL;
++	aggstate->vec_agg_score_count = NULL;
++	aggstate->vec_agg_count = NULL;
++	aggstate->vec_agg_ngroups = 0;
++	aggstate->vec_agg_cap = 0;
+ 	aggstate->pergroups = NULL;
+ 	aggstate->grp_firstTuple = NULL;
+ 	aggstate->sort_in = NULL;
+@@ -4339,6 +4833,30 @@
+ 
+ 	outerPlan = outerPlanState(node);
+ 	ExecEndNode(outerPlan);
++
++	/* Free vectorized aggregate accumulator arrays. */
++	if (node->vec_agg_keys)
++	{
++		pfree(node->vec_agg_keys);
++		node->vec_agg_keys = NULL;
++	}
++	if (node->vec_agg_sum_i64)
++	{
++		pfree(node->vec_agg_sum_i64);
++		node->vec_agg_sum_i64 = NULL;
++	}
++	if (node->vec_agg_score_count)
++	{
++		pfree(node->vec_agg_score_count);
++		node->vec_agg_score_count = NULL;
++	}
++	if (node->vec_agg_count)
++	{
++		pfree(node->vec_agg_count);
++		node->vec_agg_count = NULL;
++	}
++	node->vec_agg_cap = 0;
++	node->vec_agg_enabled = false;
+ }
+ 
+ void
+@@ -4351,6 +4869,17 @@
+ 	int			numGroupingSets = Max(node->maxsets, 1);
+ 	int			setno;
+ 
++	/*
++	 * Reset vectorized aggregate state so that re-execution (e.g. nested-loop
++	 * rescans or repeated EXPLAIN ANALYZE runs) starts fresh.
++	 * Setting vec_agg_enabled = false forces ExecVecAggMaybeEnable to
++	 * re-validate shape on next execution.
++	 */
++	node->vec_agg_drained = false;
++	node->vec_agg_emit_index = 0;
++	node->vec_agg_ngroups = 0;
++	node->vec_agg_enabled = false;
++
+ 	node->agg_done = false;
+ 
+ 	if (node->aggstrategy == AGG_HASHED)

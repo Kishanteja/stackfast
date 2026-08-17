@@ -1,0 +1,16 @@
+--- a/src/backend/commands/explain.c
++++ b/src/backend/commands/explain.c
+@@ -1223,7 +1223,12 @@
+ 			sname = "Hash Join";
+ 			break;
+ 		case T_SeqScan:
+-			pname = sname = "Seq Scan";
++			if (planstate != NULL &&
++				IsA(plan, SeqScan) &&
++				((ScanState *) planstate)->vec_active)
++				pname = "Vectorized Seq Scan";
++			else
++				pname = "Seq Scan";
+ 			break;
+ 		case T_SampleScan:
+ 			pname = sname = "Sample Scan";
